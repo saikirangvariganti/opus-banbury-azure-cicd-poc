@@ -1,0 +1,186 @@
+name: CI/CD Pipeline — Opus Banbury Azure DevOps POC
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - feature/**
+  pull_request:
+    branches:
+      - main
+      - develop
+
+env:
+  ACR_NAME: opusbanburyacr
+  APP_SERVICE_NAME: opus-banbury-app
+  DOTNET_VERSION: '8.0.x'
+  NODE_VERSION: '20'
+  IMAGE_TAG: ${{ github.run_number }}
+
+jobs:
+  build:
+    name: Build .NET Application
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore NuGet packages
+        run: dotnet restore app/dotnet/App.csproj
+
+      - name: Build application
+        run: dotnet build app/dotnet/App.csproj --configuration Release --no-restore
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-build
+          path: app/dotnet/
+
+  test:
+    name: Run Unit Tests
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore NuGet packages
+        run: dotnet restore app/dotnet/App.csproj
+
+      - name: Run tests with code coverage
+        run: |
+          dotnet test app/dotnet/App.csproj \
+            --configuration Release \
+            --no-restore \
+            --collect:"XPlat Code Coverage" \
+            --results-directory ./TestResults
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: TestResults/
+
+  docker:
+    name: Docker Build and Push to ACR
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to Azure Container Registry
+        run: az acr login --name ${{ env.ACR_NAME }}
+
+      - name: Build and push .NET API image
+        run: |
+          docker build -t ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:${{ env.IMAGE_TAG }} \
+                       -t ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:latest \
+                       -f app/dotnet/Dockerfile .
+          docker push ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:${{ env.IMAGE_TAG }}
+          docker push ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:latest
+
+      - name: Build and push React frontend image
+        run: |
+          docker build -t ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-frontend:${{ env.IMAGE_TAG }} \
+                       -t ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-frontend:latest \
+                       -f app/react/Dockerfile .
+          docker push ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-frontend:${{ env.IMAGE_TAG }}
+          docker push ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-frontend:latest
+
+  deploy-dev:
+    name: Deploy to Dev Environment
+    runs-on: ubuntu-latest
+    needs: docker
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: dev
+      url: https://opus-banbury-app-dev.azurewebsites.net
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service Dev
+        run: |
+          az webapp config container set \
+            --name ${{ env.APP_SERVICE_NAME }}-dev \
+            --resource-group opus-banbury-rg \
+            --docker-custom-image-name ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:${{ env.IMAGE_TAG }} \
+            --docker-registry-server-url https://${{ env.ACR_NAME }}.azurecr.io
+
+      - name: Health check Dev
+        run: |
+          sleep 30
+          curl -f https://${{ env.APP_SERVICE_NAME }}-dev.azurewebsites.net/health
+
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://opus-banbury-app.azurewebsites.net
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service Production
+        run: |
+          az webapp config container set \
+            --name ${{ env.APP_SERVICE_NAME }} \
+            --resource-group opus-banbury-rg \
+            --docker-custom-image-name ${{ env.ACR_NAME }}.azurecr.io/opus-banbury-api:${{ env.IMAGE_TAG }} \
+            --docker-registry-server-url https://${{ env.ACR_NAME }}.azurecr.io
+
+      - name: Health check Production
+        run: |
+          sleep 30
+          curl -f https://${{ env.APP_SERVICE_NAME }}.azurewebsites.net/health
+
+      - name: Notify Jira on deployment
+        run: |
+          echo "Deployment to production complete. Run: ${{ github.run_number }}. Notifying Jira OPS."

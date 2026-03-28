@@ -1,0 +1,48 @@
+{
+  "webhook_url": "https://your-jira.atlassian.net/rest/api/3/issue",
+  "project_key": "OPS",
+  "events": [
+    "pipeline.started",
+    "pipeline.completed",
+    "pipeline.failed"
+  ],
+  "authentication": {
+    "type": "bearer_token",
+    "token_secret_name": "JIRA_API_TOKEN"
+  },
+  "payload_template": {
+    "fields": {
+      "project": {
+        "key": "OPS"
+      },
+      "summary": "Pipeline run {{pipeline_name}} — Build #{{build_number}}",
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Pipeline: {{pipeline_name}}\nStatus: {{status}}\nBranch: {{branch}}\nCommit: {{commit_sha}}\nURL: {{pipeline_url}}"
+              }
+            ]
+          }
+        ]
+      },
+      "issuetype": {
+        "name": "Task"
+      }
+    }
+  },
+  "filters": {
+    "branches": ["main", "develop"],
+    "stages": ["Deploy-Prod", "Deploy-Dev"],
+    "on_failure_only": false
+  },
+  "retry": {
+    "max_attempts": 3,
+    "backoff_seconds": 5
+  }
+}

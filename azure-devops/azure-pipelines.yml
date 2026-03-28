@@ -1,0 +1,219 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - feature/*
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  ACR_NAME: 'opusbanburyacr'
+  APP_SERVICE_NAME: 'opus-banbury-app'
+  IMAGE_TAG: '$(Build.BuildId)'
+  DOTNET_VERSION: '8.0.x'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+stages:
+  - stage: Build
+    displayName: 'Build .NET Application'
+    jobs:
+      - job: BuildDotNet
+        displayName: 'Restore, Build, and Compile'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '$(DOTNET_VERSION)'
+
+          - script: dotnet restore app/dotnet/App.csproj
+            displayName: 'dotnet restore'
+
+          - script: dotnet build app/dotnet/App.csproj --configuration Release --no-restore
+            displayName: 'dotnet build'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Build Artifacts'
+            inputs:
+              pathToPublish: '$(Build.ArtifactStagingDirectory)'
+              artifactName: 'drop'
+
+  - stage: Test
+    displayName: 'Run Unit Tests'
+    dependsOn: Build
+    jobs:
+      - job: UnitTests
+        displayName: 'Execute Unit Tests with Coverage'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '$(DOTNET_VERSION)'
+
+          - script: dotnet restore app/dotnet/App.csproj
+            displayName: 'dotnet restore'
+
+          - script: |
+              dotnet test app/dotnet/App.csproj \
+                --configuration Release \
+                --no-restore \
+                --collect:"XPlat Code Coverage" \
+                --results-directory $(Build.SourcesDirectory)/TestResults
+            displayName: 'dotnet test with coverage'
+
+          - task: PublishCodeCoverageResults@1
+            displayName: 'Publish Code Coverage'
+            inputs:
+              codeCoverageTool: 'Cobertura'
+              summaryFileLocation: '$(Build.SourcesDirectory)/TestResults/**/coverage.cobertura.xml'
+
+  - stage: Docker
+    displayName: 'Docker Build and Push to ACR'
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - job: DockerBuildPush
+        displayName: 'Build Docker Image and Push to ACR'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Login to Azure Container Registry'
+            inputs:
+              azureSubscription: 'AzureServiceConnection'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az acr login --name $(ACR_NAME)
+
+          - task: Docker@2
+            displayName: 'Build Docker Image (.NET)'
+            inputs:
+              command: 'build'
+              Dockerfile: 'app/dotnet/Dockerfile'
+              tags: |
+                $(ACR_NAME).azurecr.io/opus-banbury-api:$(IMAGE_TAG)
+                $(ACR_NAME).azurecr.io/opus-banbury-api:latest
+
+          - task: Docker@2
+            displayName: 'Push Docker Image to ACR'
+            inputs:
+              command: 'push'
+              tags: |
+                $(ACR_NAME).azurecr.io/opus-banbury-api:$(IMAGE_TAG)
+                $(ACR_NAME).azurecr.io/opus-banbury-api:latest
+
+          - task: Docker@2
+            displayName: 'Build React Frontend Image'
+            inputs:
+              command: 'build'
+              Dockerfile: 'app/react/Dockerfile'
+              tags: |
+                $(ACR_NAME).azurecr.io/opus-banbury-frontend:$(IMAGE_TAG)
+                $(ACR_NAME).azurecr.io/opus-banbury-frontend:latest
+
+          - task: Docker@2
+            displayName: 'Push React Image to ACR'
+            inputs:
+              command: 'push'
+              tags: |
+                $(ACR_NAME).azurecr.io/opus-banbury-frontend:$(IMAGE_TAG)
+                $(ACR_NAME).azurecr.io/opus-banbury-frontend:latest
+
+  - stage: Deploy_Dev
+    displayName: 'Deploy to Dev Environment'
+    dependsOn: Docker
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      ENVIRONMENT: 'dev'
+    jobs:
+      - deployment: DeployDev
+        displayName: 'Deploy to Azure App Service (Dev)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Deploy to App Service Dev'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az webapp config container set \
+                        --name $(APP_SERVICE_NAME)-dev \
+                        --resource-group opus-banbury-rg \
+                        --docker-custom-image-name $(ACR_NAME).azurecr.io/opus-banbury-api:$(IMAGE_TAG) \
+                        --docker-registry-server-url https://$(ACR_NAME).azurecr.io
+
+                - task: AzureCLI@2
+                  displayName: 'Health Check Dev'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      sleep 30
+                      curl -f https://$(APP_SERVICE_NAME)-dev.azurewebsites.net/health || exit 1
+
+  - stage: Deploy_Prod
+    displayName: 'Deploy to Production'
+    dependsOn: Deploy_Dev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      ENVIRONMENT: 'prod'
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to Azure App Service (Production)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Deploy to App Service Production'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az webapp config container set \
+                        --name $(APP_SERVICE_NAME) \
+                        --resource-group opus-banbury-rg \
+                        --docker-custom-image-name $(ACR_NAME).azurecr.io/opus-banbury-api:$(IMAGE_TAG) \
+                        --docker-registry-server-url https://$(ACR_NAME).azurecr.io
+
+                - task: AzureCLI@2
+                  displayName: 'Health Check Production'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      sleep 30
+                      curl -f https://$(APP_SERVICE_NAME).azurewebsites.net/health || exit 1
+
+                - task: AzureCLI@2
+                  displayName: 'Notify Jira on Deploy'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "Pipeline completed. Build: $(Build.BuildId). Notifying Jira project OPS."

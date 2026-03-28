@@ -1,0 +1,29 @@
+{
+  "acr_name": "opusbanburyacr",
+  "app_service_name": "opus-banbury-app",
+  "dotnet_version": "8.0",
+  "node_version": "20",
+  "environments": ["dev", "staging", "prod"],
+  "resource_group": "opus-banbury-rg",
+  "location": "uksouth",
+  "docker": {
+    "api_image": "opus-banbury-api",
+    "frontend_image": "opus-banbury-frontend",
+    "tag_strategy": "build_number"
+  },
+  "pipeline": {
+    "stages": ["Build", "Test", "Docker", "Deploy-Dev", "Deploy-Prod"],
+    "approval_required_for": ["prod"],
+    "branch_strategy": {
+      "main": ["Deploy-Prod"],
+      "develop": ["Deploy-Dev"],
+      "feature": []
+    }
+  },
+  "jira": {
+    "project_key": "OPS",
+    "notify_on": ["pipeline.started", "pipeline.completed", "pipeline.failed"]
+  },
+  "health_check_path": "/health",
+  "key_vault_name": "opus-banbury-kv"
+}
